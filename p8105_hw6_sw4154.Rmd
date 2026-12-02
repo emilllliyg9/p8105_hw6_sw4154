@@ -1,0 +1,496 @@
+---
+title: "Homework 6"
+author: "Songyao Wang"
+output: github_document
+---
+
+```{r setup, include=FALSE}
+library(tidyverse)
+
+knitr::opts_chunk$set(
+  echo = TRUE,
+  message = FALSE,
+  fig.width = 9,
+  fig.height = 6
+)
+
+theme_set(theme_minimal(base_size = 12))
+```
+
+# Problem 1
+
+```{r clean-homicide}
+homicide_raw =
+  read_csv(
+    "data/homicide-data.csv",
+    na = c("", "NA", "Unknown"),
+    show_col_types = FALSE
+  )
+
+homicide =
+  homicide_raw |>
+  mutate(
+    city_state = str_c(city, state, sep = ", "),
+    victim_age = as.numeric(victim_age),
+    victim_race = str_to_lower(victim_race),
+    victim_sex = str_to_lower(victim_sex),
+    solved = case_when(
+      disposition == "Closed by arrest" ~ 1L,
+      disposition %in% c(
+        "Closed without arrest",
+        "Open/No arrest"
+      ) ~ 0L,
+      TRUE ~ NA_integer_
+    )
+  ) |>
+  filter(
+    !city_state %in% c(
+      "Dallas, TX",
+      "Phoenix, AZ",
+      "Kansas City, MO",
+      "Tulsa, AL"
+    ),
+    victim_race %in% c("white", "black"),
+    victim_sex %in% c("female", "male")
+  ) |>
+  mutate(
+    victim_sex = factor(
+      victim_sex,
+      levels = c("female", "male")
+    ),
+    victim_race = factor(
+      victim_race,
+      levels = c("white", "black")
+    )
+  ) |>
+  select(
+    city_state, solved,
+    victim_age, victim_sex, victim_race
+  ) |>
+  drop_na()
+
+homicide |>
+  summarize(
+    n_cases = n(),
+    n_cities = n_distinct(city_state)
+  )
+```
+
+After excluding the specified cities, restricting victim race to Black or White, and removing observations with missing analysis variables, the dataset included 39,362 homicides across 47 cities. Cases closed by arrest were classified as solved, while cases closed without arrest or remaining open were classified as unresolved.
+
+```{r baltimore-model}
+baltimore_fit =
+  glm(
+    solved ~ victim_age + victim_sex + victim_race,
+    data = filter(homicide, city_state == "Baltimore, MD"),
+    family = binomial()
+  )
+
+baltimore_or =
+  broom::tidy(
+    baltimore_fit,
+    conf.int = TRUE,
+    exponentiate = TRUE
+  ) |>
+  filter(term == "victim_sexmale") |>
+  select(term, estimate, conf.low, conf.high)
+
+knitr::kable(
+  baltimore_or,
+  digits = 3,
+  caption = "Adjusted odds ratio for male versus female victims in Baltimore"
+)
+```
+
+In Baltimore, the adjusted odds ratio for solving homicides involving male versus female victims was 0.426 (95% CI: 0.324–0.558). After adjusting for victim age and race, homicides involving male victims had approximately 57% lower odds of being solved. The confidence interval was entirely below 1, providing evidence of an association between victim sex and case resolution.
+
+
+```{r city-models}
+city_results =
+  homicide |>
+  nest(data = -city_state) |>
+  mutate(
+    fit = map(
+      data,
+      \(city_data) glm(
+        solved ~ victim_age + victim_sex + victim_race,
+        data = city_data,
+        family = binomial()
+      )
+    ),
+    results = map(
+      fit,
+      \(model) broom::tidy(
+        model,
+        conf.int = TRUE,
+        exponentiate = TRUE
+      ) |>
+        filter(term == "victim_sexmale")
+    )
+  ) |>
+  select(city_state, results) |>
+  unnest(results)
+
+knitr::kable(
+  select(city_results, city_state, estimate, conf.low, conf.high),
+  digits = 3
+)
+```
+
+```{r city-or-plot, fig.height=11}
+city_results |>
+  ggplot(
+    aes(
+      x = estimate,
+      y = fct_reorder(city_state, estimate)
+    )
+  ) +
+  geom_vline(
+    xintercept = 1,
+    linetype = "dashed",
+    color = "grey50"
+  ) +
+  geom_segment(
+    aes(x = conf.low, xend = conf.high, yend = fct_reorder(city_state, estimate)),
+    color = "#2166AC"
+  ) +
+  geom_point(color = "#2166AC", size = 1.8) +
+  scale_x_log10() +
+  labs(
+    title = "Adjusted odds of homicide resolution",
+    subtitle = "Male versus female victims, adjusted for age and race",
+    x = "Adjusted odds ratio with 95% CI (log scale)",
+    y = NULL
+  )
+```
+
+Most cities had adjusted odds ratios below 1, suggesting lower odds of resolution for homicides involving male victims. New York had the lowest estimate (OR = 0.262, 95% CI: 0.133–0.485). Albuquerque had the highest estimate (OR = 1.767, 95% CI: 0.825–3.762), although its confidence interval included 1. Several cities, including Baltimore and Chicago, had intervals entirely below 1, while many others had intervals spanning 1. Wider intervals indicate greater uncertainty, and differences between city-specific point estimates alone do not establish statistically significant differences between cities.
+
+
+# Problem 2
+
+```{r weather-data}
+data("weather_df", package = "p8105.datasets")
+
+weather =
+  weather_df |>
+  filter(name == "CentralPark_NY") |>
+  select(tmax, tmin, prcp) |>
+  drop_na()
+
+weather_fit =
+  lm(tmax ~ tmin + prcp, data = weather)
+
+knitr::kable(broom::tidy(weather_fit), digits = 4)
+```
+
+In the fitted model, a 1°C increase in minimum temperature was associated with a 1.035°C increase in maximum temperature, holding precipitation constant. The precipitation coefficient was −0.0016 (p = 0.104), indicating limited evidence of an association with maximum temperature after adjusting for minimum temperature.
+
+```{r weather-bootstrap}
+set.seed(4154)
+
+bootstrap_results =
+  modelr::bootstrap(weather, n = 5000) |>
+  mutate(
+    fit = map(
+      strap,
+      \(sample_data) lm(
+        tmax ~ tmin + prcp,
+        data = as_tibble(sample_data)
+      )
+    ),
+    r_squared = map_dbl(
+      fit,
+      \(model) broom::glance(model)$r.squared
+    ),
+    coefficient_ratio = map_dbl(
+      fit,
+      \(model) {
+        coefficients =
+          broom::tidy(model) |>
+          filter(term %in% c("tmin", "prcp")) |>
+          select(term, estimate) |>
+          pivot_wider(
+            names_from = term,
+            values_from = estimate
+          )
+
+        coefficients$tmin / coefficients$prcp
+      }
+    )
+  ) |>
+  select(.id, r_squared, coefficient_ratio)
+
+bootstrap_ci =
+  bootstrap_results |>
+  pivot_longer(
+    cols = c(r_squared, coefficient_ratio),
+    names_to = "quantity",
+    values_to = "estimate"
+  ) |>
+  group_by(quantity) |>
+  summarize(
+    lower_95 = quantile(estimate, 0.025),
+    upper_95 = quantile(estimate, 0.975),
+    .groups = "drop"
+  )
+
+knitr::kable(
+  bootstrap_ci,
+  digits = 4,
+  caption = "Bootstrap percentile 95% confidence intervals"
+)
+```
+
+```{r bootstrap-distributions}
+bootstrap_results |>
+  pivot_longer(
+    cols = c(r_squared, coefficient_ratio),
+    names_to = "quantity",
+    values_to = "estimate"
+  ) |>
+  mutate(
+    quantity = recode(
+      quantity,
+      r_squared = "R-squared",
+      coefficient_ratio = "Coefficient ratio: tmin / prcp"
+    )
+  ) |>
+  ggplot(aes(x = estimate)) +
+  geom_histogram(
+    bins = 50,
+    fill = "#2166AC",
+    color = "white"
+  ) +
+  facet_wrap(~ quantity, scales = "free", ncol = 1) +
+  labs(
+    title = "Distributions of 5,000 bootstrap estimates",
+    x = "Bootstrap estimate",
+    y = "Count"
+  )
+```
+
+Across 5,000 bootstrap samples, the R-squared distribution was concentrated around 0.91 and was approximately bell-shaped with a slightly longer left tail. Its 95% percentile confidence interval was 0.8947–0.9278, indicating that the model explained approximately 89%–93% of the variation in maximum temperature.
+
+The coefficient ratio had an unstable distribution with extreme values in both directions and a 95% percentile confidence interval of −6151.98 to 3826.89. This instability occurs because the precipitation coefficient, which forms the denominator, can approach zero or change sign across bootstrap samples. Extreme ratios stretch the horizontal axis, compressing most estimates into a narrow region of the histogram.
+
+
+
+
+# Problem 3
+
+```{r clean-birthweight}
+birthweight_raw =
+  read_csv(
+    "data/birthweight.csv",
+    show_col_types = FALSE
+  )
+
+missing_summary =
+  birthweight_raw |>
+  summarize(across(everything(), \(x) sum(is.na(x)))) |>
+  pivot_longer(
+    everything(),
+    names_to = "variable",
+    values_to = "n_missing"
+  )
+
+knitr::kable(missing_summary)
+
+birthweight =
+  birthweight_raw |>
+  mutate(
+    babysex = factor(
+      babysex,
+      levels = c(1, 2),
+      labels = c("Male", "Female")
+    ),
+    frace = factor(
+      frace,
+      levels = c(1, 2, 3, 4, 8, 9),
+      labels = c(
+        "White", "Black", "Asian",
+        "Puerto Rican", "Other", "Unknown"
+      )
+    ),
+    mrace = factor(
+      mrace,
+      levels = c(1, 2, 3, 4, 8),
+      labels = c(
+        "White", "Black", "Asian",
+        "Puerto Rican", "Other"
+      )
+    ),
+    malform = factor(
+      malform,
+      levels = c(0, 1),
+      labels = c("Absent", "Present")
+    )
+  )
+
+# Use the same complete observations for all three models.
+birthweight_analysis =
+  birthweight |>
+  select(
+    bwt, bhead, blength, gaweeks,
+    babysex, smoken, ppbmi
+  ) |>
+  drop_na()
+
+tibble(
+  n_original = nrow(birthweight),
+  n_analyzed = nrow(birthweight_analysis),
+  n_excluded = nrow(birthweight) - nrow(birthweight_analysis)
+) |>
+  knitr::kable()
+```
+
+All 4,342 observations had complete information on the variables used in the three candidate models, so no observations were excluded from the model comparison.
+
+
+```{r proposed-model}
+proposed_fit =
+  lm(
+    bwt ~ bhead + blength + gaweeks + babysex + smoken + ppbmi,
+    data = birthweight_analysis
+  )
+
+knitr::kable(
+  broom::tidy(proposed_fit, conf.int = TRUE),
+  digits = 3
+)
+```
+
+Holding the other predictors constant, each additional centimeter of head circumference and birth length was associated with approximately 140 g and 81 g higher birthweight, respectively. Each additional gestational week was associated with 14.4 g higher birthweight. Female infants had an estimated birthweight 32.0 g higher than males with the same values of the other predictors. Each additional cigarette smoked per day was associated with 1.79 g lower birthweight, while each additional unit of pre-pregnancy BMI was associated with 3.47 g higher birthweight.
+
+
+```{r residual-plot}
+birthweight_analysis |>
+  modelr::add_predictions(proposed_fit, var = "fitted") |>
+  modelr::add_residuals(proposed_fit, var = "residual") |>
+  ggplot(aes(x = fitted, y = residual)) +
+  geom_point(alpha = 0.2, size = 1) +
+  geom_hline(
+    yintercept = 0,
+    linetype = "dashed",
+    color = "grey50"
+  ) +
+  geom_smooth(
+    method = "loess",
+    se = FALSE,
+    color = "#D55E00"
+  ) +
+  labs(
+    title = "Residuals versus fitted birthweight",
+    x = "Fitted birthweight (g)",
+    y = "Residual (g)"
+  )
+```
+
+Residuals were generally centered near zero across the main range of fitted birthweights. However, the smooth curve showed curvature, especially at low fitted values, suggesting that the linear model may not fully capture the relationships. Several large residuals were also present. Positive residuals at the lowest fitted values indicate underprediction for these observations, although this region contained relatively few observations.
+
+
+```{r cross-validation}
+set.seed(4155)
+
+cv_results =
+  modelr::crossv_mc(
+    birthweight_analysis,
+    n = 100,
+    test = 0.2
+  ) |>
+  mutate(
+    train = map(train, as_tibble),
+    test = map(test, as_tibble),
+    proposed_model = map(
+      train,
+      \(training_data) lm(
+        bwt ~ bhead + blength + gaweeks + babysex + smoken + ppbmi,
+        data = training_data
+      )
+    ),
+    simple_model = map(
+      train,
+      \(training_data) lm(
+        bwt ~ blength + gaweeks,
+        data = training_data
+      )
+    ),
+    interaction_model = map(
+      train,
+      \(training_data) lm(
+        bwt ~ bhead * blength * babysex,
+        data = training_data
+      )
+    ),
+    rmse_proposed = map2_dbl(
+      proposed_model, test,
+      \(model, testing_data) modelr::rmse(model, testing_data)
+    ),
+    rmse_simple = map2_dbl(
+      simple_model, test,
+      \(model, testing_data) modelr::rmse(model, testing_data)
+    ),
+    rmse_interaction = map2_dbl(
+      interaction_model, test,
+      \(model, testing_data) modelr::rmse(model, testing_data)
+    )
+  )
+
+cv_long =
+  cv_results |>
+  select(.id, starts_with("rmse_")) |>
+  pivot_longer(
+    cols = starts_with("rmse_"),
+    names_to = "model",
+    values_to = "rmse"
+  ) |>
+  mutate(
+    model = recode(
+      model,
+      rmse_proposed = "Proposed",
+      rmse_simple = "Length + gestational age",
+      rmse_interaction = "Head × length × sex"
+    )
+  )
+
+cv_summary =
+  cv_long |>
+  group_by(model) |>
+  summarize(
+    mean_rmse = mean(rmse),
+    median_rmse = median(rmse),
+    sd_rmse = sd(rmse),
+    .groups = "drop"
+  ) |>
+  arrange(mean_rmse)
+
+knitr::kable(
+  cv_summary,
+  digits = 2,
+  caption = "Test-set RMSE across 100 Monte Carlo splits"
+)
+```
+
+
+
+```{r cv-comparison}
+ggplot(
+  cv_long,
+  aes(x = model, y = rmse, fill = model)
+) +
+  geom_boxplot(alpha = 0.7) +
+  guides(fill = "none") +
+  labs(
+    title = "Cross-validated prediction error",
+    x = NULL,
+    y = "Test-set RMSE (g)"
+  ) +
+  theme(
+    axis.text.x = element_text(angle = 15, hjust = 1)
+  )
+```
+
+Across 100 Monte Carlo splits, the proposed model had the lowest mean test-set RMSE (286.09 g), followed closely by the head circumference–length–sex interaction model (289.43 g). The model using only birth length and gestational age had a higher mean RMSE (332.91 g) and greater variability across splits. The proposed and interaction models had substantially overlapping RMSE distributions, with only a small difference in average prediction error. These results favor the proposed model among the three candidates, while its residual pattern suggests room for improvement.
+
+
